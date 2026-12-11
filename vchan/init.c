@@ -24,6 +24,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <poll.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <xenstore.h>
 #include <xenctrl.h>
 #include <assert.h>
@@ -50,6 +52,7 @@ libvchan_t *libvchan_server_init(int domain, int port, size_t read_min, size_t w
     ctrl = calloc(1, sizeof(*ctrl));
     if (!ctrl)
         return NULL;
+    ctrl->evtchn_fd = -1;
 
     if (asprintf(&ctrl->xs_path, "data/vchan/%d/%d", domain, port) < 0)
         goto err_asprintf;
@@ -58,7 +61,8 @@ libvchan_t *libvchan_server_init(int domain, int port, size_t read_min, size_t w
         goto err_server_init;
     ctrl->xenvchan->blocking = 1;
     ctrl->remote_domain = domain;
-    if (!(ctrl->xc_handle = xc_interface_open(NULL, NULL, 0)))
+    if (libvchan__use_xc_at_init() &&
+            !(ctrl->xc_handle = xc_interface_open(NULL, NULL, 0)))
         goto err_xc_open;
     return ctrl;
 err_xc_open:
@@ -72,8 +76,9 @@ err_asprintf:
 
 libvchan_t *libvchan_client_init_async(int domain, int port, int *watch_fd) {
     libvchan_t *ctrl;
-    xc_interface *xc_handle;
+    xc_interface *xc_handle = NULL;
     struct xs_handle *xs;
+    int evtchn_fd = -1;
 
     if (domain < 0 || (unsigned)domain >= DOMID_FIRST_RESERVED) {
         fprintf(stderr, "Invalid peer domain ID %d\n", domain);
@@ -85,10 +90,19 @@ libvchan_t *libvchan_client_init_async(int domain, int port, int *watch_fd) {
         return NULL;
     }
 
-    xc_handle = xc_interface_open(NULL, NULL, 0);
-    if (!xc_handle) {
-        /* error already logged by xc_interface_open */
-        goto err;
+    if (libvchan__use_xc_at_init()) {
+        xc_handle = xc_interface_open(NULL, NULL, 0);
+        if (!xc_handle) {
+            /* error already logged by xc_interface_open */
+            goto err;
+        }
+    } else {
+        /* used by libvchan__check_domain_alive() while waiting */
+        evtchn_fd = open("/dev/xen/evtchn", O_RDWR | O_CLOEXEC);
+        if (evtchn_fd < 0) {
+            perror("open /dev/xen/evtchn");
+            goto err;
+        }
     }
 
     /* wait for server to appear */
@@ -112,6 +126,7 @@ libvchan_t *libvchan_client_init_async(int domain, int port, int *watch_fd) {
         goto err_xs;
     ctrl->xs = xs;
     ctrl->xc_handle = xc_handle;
+    ctrl->evtchn_fd = evtchn_fd;
     ctrl->remote_domain = domain;
     ctrl->local_domain = DOMID_INVALID;
     ctrl->port = port;
@@ -127,7 +142,10 @@ libvchan_t *libvchan_client_init_async(int domain, int port, int *watch_fd) {
 err_xs:
     xs_close(xs);
 err_xc:
-    xc_interface_close(xc_handle);
+    if (xc_handle)
+        xc_interface_close(xc_handle);
+    if (evtchn_fd >= 0)
+        close(evtchn_fd);
 err:
     return NULL;
 }
@@ -209,7 +227,7 @@ int libvchan_client_init_async_finish(libvchan_t *ctrl, bool blocking) {
     if (tmp_str)
         free(tmp_str);
     else {
-        if (!libvchan__check_domain_alive(ctrl->xc_handle, ctrl->remote_domain)) {
+        if (!libvchan__check_domain_alive(ctrl, ctrl->remote_domain)) {
             fprintf(stderr, "domain dead\n");
             goto err;
         }
@@ -236,6 +254,11 @@ int libvchan_client_init_async_finish(libvchan_t *ctrl, bool blocking) {
     ctrl->xs_path = NULL;
     if (!ctrl->xenvchan)
         goto err;
+    /* from now on, the vchan's own event channel fd is used */
+    if (ctrl->evtchn_fd >= 0) {
+        close(ctrl->evtchn_fd);
+        ctrl->evtchn_fd = -1;
+    }
     ctrl->xenvchan->blocking = blocking;
     /* notify server */
     xc_evtchn_notify(ctrl->xenvchan->event, ctrl->xenvchan->event_port);

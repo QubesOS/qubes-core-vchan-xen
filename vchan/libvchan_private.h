@@ -34,10 +34,15 @@ struct libvchan {
     int remote_domain;
     int local_domain;
     int port;
+    /* client only, until connected: used to query event channel status */
+    int evtchn_fd;
+    /* outside dom0 xc_handle is opened on first use, see io.c */
+    bool xc_open_tried;
     xc_interface *xc_handle;
     struct xs_handle *xs;
 };
 
-int libvchan__check_domain_alive(xc_interface *xc_handle, int dom);
+bool libvchan__use_xc_at_init(void);
+int libvchan__check_domain_alive(struct libvchan *ctrl, int dom);
 
 #endif
