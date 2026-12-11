@@ -30,8 +30,84 @@
 #include "libvchan.h"
 #include "libvchan_private.h"
 
+#if defined(__linux__) && !defined(CONFIG_STUBDOM)
+#define HAVE_EVTCHN_STATUS_IOCTL
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#if defined(__has_include) && __has_include(<xen/evtchn.h>)
+#include <xen/evtchn.h>
+#else
+#include <xen/sys/evtchn.h>
+#endif
+
+#ifndef IOCTL_EVTCHN_STATUS
+#define IOCTL_EVTCHN_STATUS \
+    _IOC(_IOC_READ | _IOC_WRITE, 'E', 8, sizeof(struct ioctl_evtchn_status))
+struct ioctl_evtchn_status {
+    unsigned int dom;
+    unsigned int port;
+    unsigned int status;
+};
+#endif
+
+/*
+ * Only dom0 keeps opening libxenctrl (/dev/xen/privcmd) up front, so it can
+ * still check XEN_DOMINF_dying. Other domains query event channel status
+ * through /dev/xen/evtchn, which does not need privcmd access or
+ * xen_privcmd.unrestricted.
+ */
+bool libvchan__use_xc_at_init(void) {
+    char buf[64] = { 0 };
+    ssize_t len;
+    int fd;
+
+    fd = open("/proc/xen/capabilities", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    len = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    return len > 0 && strstr(buf, "control_d") != NULL;
+}
+
+/* returns -1 with errno ENOTTY if the kernel lacks IOCTL_EVTCHN_STATUS */
+static int evtchn_fd_status(int fd, unsigned int dom, unsigned int port,
+                            unsigned int *status) {
+    struct ioctl_evtchn_status st = {
+        .dom = dom,
+        .port = port,
+    };
+
+    if (fd < 0) {
+        errno = EBADF;
+        return -1;
+    }
+    if (ioctl(fd, IOCTL_EVTCHN_STATUS, &st) < 0)
+        return -1;
+    *status = st.status;
+    return 0;
+}
+#else
+bool libvchan__use_xc_at_init(void) {
+    return true;
+}
+#endif
+
+/*
+ * Outside dom0 libxenctrl is only a fallback for kernels without
+ * IOCTL_EVTCHN_STATUS, so open it on first use.
+ */
+static xc_interface *get_xc_handle(libvchan_t *ctrl) {
+    if (!ctrl->xc_handle && !ctrl->xc_open_tried) {
+        ctrl->xc_open_tried = true;
+        ctrl->xc_handle = xc_interface_open(NULL, NULL, 0);
+    }
+    return ctrl->xc_handle;
+}
+
 /* check if domain is still alive */
-int libvchan__check_domain_alive(xc_interface *xc_handle, int dom) {
+int libvchan__check_domain_alive(libvchan_t *ctrl, int dom) {
+    xc_interface *xc_handle;
     struct evtchn_status evst;
 #ifdef HAVE_XC_DOMAIN_GETINFO_SINGLE
     xc_domaininfo_t dominfo;
@@ -39,6 +115,27 @@ int libvchan__check_domain_alive(xc_interface *xc_handle, int dom) {
     xc_dominfo_t dominfo;
 #endif
     int ret;
+
+#ifdef HAVE_EVTCHN_STATUS_IOCTL
+    if (!ctrl->xc_handle) {
+        int fd = ctrl->xenvchan ?
+            libxenvchan_fd_for_select(ctrl->xenvchan) : ctrl->evtchn_fd;
+        unsigned int status;
+
+        /* same ESRCH vs EINVAL logic as the xc_evtchn_status() fallback
+         * below; the kernel reports EINVAL (domain exists) as success */
+        if (evtchn_fd_status(fd, dom, ~0U, &status) == 0)
+            return 1;
+        if (errno == ESRCH)
+            return 0;
+        if (errno != ENOTTY && errno != ENOSYS)
+            return 1;
+    }
+#endif
+
+    xc_handle = get_xc_handle(ctrl);
+    if (!xc_handle)
+        return 1;
 
     /* first try using domctl, more reliable but available in a privileged
      * domain only */
@@ -141,7 +238,7 @@ int libvchan_wait(libvchan_t *ctrl) {
             };
             switch (poll(fds, 1, 10000)) {
                 case 0:
-                    if (!libvchan__check_domain_alive(ctrl->xc_handle, ctrl->remote_domain))
+                    if (!libvchan__check_domain_alive(ctrl, ctrl->remote_domain))
                         return -1;
                     break;
                 case 1:
@@ -221,6 +318,8 @@ void libvchan_close(libvchan_t *ctrl) {
     /* this releases watches too */
     if (ctrl->xs)
         xs_close(ctrl->xs);
+    if (ctrl->evtchn_fd >= 0)
+        close(ctrl->evtchn_fd);
     if (ctrl->xc_handle)
         xc_interface_close(ctrl->xc_handle);
     free(ctrl);
@@ -246,32 +345,60 @@ int libvchan_buffer_space(libvchan_t *ctrl) {
     return libxenvchan_buffer_space(ctrl->xenvchan);
 }
 
+static int interdomain_status_to_state(libvchan_t *ctrl, int status) {
+    if (status != EVTCHNSTAT_interdomain) {
+        if (!ctrl->xenvchan->is_server)
+            ctrl->xenvchan->ring->srv_live = 0;
+        return VCHAN_DISCONNECTED;
+    }
+    return VCHAN_CONNECTED;
+}
+
 int libvchan_is_open(libvchan_t *ctrl) {
     int ret;
     struct evtchn_status evst;
+    xc_interface *xc_handle;
 
     if (!ctrl->xenvchan)
         return VCHAN_WAITING;
 
     ret = libxenvchan_is_open(ctrl->xenvchan);
     if (ret == 2) {
-        if (!libvchan__check_domain_alive(ctrl->xc_handle, ctrl->remote_domain))
+        if (!libvchan__check_domain_alive(ctrl, ctrl->remote_domain))
             return VCHAN_DISCONNECTED;
         return VCHAN_WAITING;
     }
     if (!ret)
         return VCHAN_DISCONNECTED;
     /* slow check in case of domain destroy */
+#ifdef HAVE_EVTCHN_STATUS_IOCTL
+    if (!ctrl->xc_handle) {
+        unsigned int status;
+
+        if (evtchn_fd_status(libxenvchan_fd_for_select(ctrl->xenvchan),
+                             DOMID_SELF, ctrl->xenvchan->event_port,
+                             &status) == 0)
+            return interdomain_status_to_state(ctrl, status);
+        if (errno != ENOTTY && errno != ENOSYS) {
+            perror("IOCTL_EVTCHN_STATUS");
+            return VCHAN_DISCONNECTED;
+        }
+    }
+#endif
+    xc_handle = get_xc_handle(ctrl);
+    /* Neither IOCTL_EVTCHN_STATUS nor hypercalls through privcmd are
+     * available (old kernel without xen_privcmd.unrestricted, or no access
+     * to privcmd). Rely on the ring flags only; an abruptly destroyed peer
+     * will not be noticed here. */
+    if (!xc_handle)
+        return VCHAN_CONNECTED;
     evst.port = ctrl->xenvchan->event_port;
     evst.dom = DOMID_SELF;
-    if (xc_evtchn_status(ctrl->xc_handle, &evst)) {
+    if (xc_evtchn_status(xc_handle, &evst)) {
+        if (errno == EPERM)
+            return VCHAN_CONNECTED;
         perror("xc_evtchn_status");
         return VCHAN_DISCONNECTED;
     }
-    if (evst.status != EVTCHNSTAT_interdomain) {
-        if (!ctrl->xenvchan->is_server)
-            ctrl->xenvchan->ring->srv_live = 0;
-        return VCHAN_DISCONNECTED;
-    }
-    return VCHAN_CONNECTED;
+    return interdomain_status_to_state(ctrl, evst.status);
 }
