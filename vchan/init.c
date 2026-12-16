@@ -44,6 +44,28 @@ static domid_t parse_domid(const char *ptr) {
     return (*endptr || ret >= DOMID_FIRST_RESERVED) ? DOMID_INVALID : (domid_t)ret;
 }
 
+/*
+ * Keep libxenctrl (/dev/xen/privcmd) open from init in dom0, for the domctl
+ * checks and the @releaseDomain watch, and in stubdomains. Elsewhere domctl
+ * fails anyway, and the event channel ioctl needs no privcmd access. Other
+ * domains don't mount xenfs on /proc/xen, or have no "control_d" there.
+ */
+static bool use_xc_at_init(void) {
+#ifdef CONFIG_STUBDOM
+    return true;
+#else
+    char buf[64];
+    FILE *f = fopen("/proc/xen/capabilities", "re");
+    bool ret;
+
+    if (!f)
+        return false;
+    ret = fgets(buf, sizeof(buf), f) && strstr(buf, "control_d");
+    fclose(f);
+    return ret;
+#endif
+}
+
 libvchan_t *libvchan_server_init(int domain, int port, size_t read_min, size_t write_min) {
     libvchan_t *ctrl;
 
@@ -58,7 +80,8 @@ libvchan_t *libvchan_server_init(int domain, int port, size_t read_min, size_t w
         goto err_server_init;
     ctrl->xenvchan->blocking = 1;
     ctrl->remote_domain = domain;
-    if (!(ctrl->xc_handle = xc_interface_open(NULL, NULL, 0)))
+    if (use_xc_at_init() &&
+            !(ctrl->xc_handle = xc_interface_open(NULL, NULL, 0)))
         goto err_xc_open;
     libvchan__watch_peer_death(ctrl);
     return ctrl;
@@ -73,7 +96,7 @@ err_asprintf:
 
 libvchan_t *libvchan_client_init_async(int domain, int port, int *watch_fd) {
     libvchan_t *ctrl;
-    xc_interface *xc_handle;
+    xc_interface *xc_handle = NULL;
     struct xs_handle *xs;
 
     if (domain < 0 || (unsigned)domain >= DOMID_FIRST_RESERVED) {
@@ -86,10 +109,12 @@ libvchan_t *libvchan_client_init_async(int domain, int port, int *watch_fd) {
         return NULL;
     }
 
-    xc_handle = xc_interface_open(NULL, NULL, 0);
-    if (!xc_handle) {
-        /* error already logged by xc_interface_open */
-        goto err;
+    if (use_xc_at_init()) {
+        xc_handle = xc_interface_open(NULL, NULL, 0);
+        if (!xc_handle) {
+            /* error already logged by xc_interface_open */
+            goto err;
+        }
     }
 
     /* wait for server to appear */
@@ -210,7 +235,7 @@ int libvchan_client_init_async_finish(libvchan_t *ctrl, bool blocking) {
     if (tmp_str)
         free(tmp_str);
     else {
-        if (!libvchan__check_domain_alive(ctrl->xc_handle, ctrl->remote_domain)) {
+        if (!libvchan__check_domain_alive(ctrl)) {
             fprintf(stderr, "domain dead\n");
             goto err;
         }

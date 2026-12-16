@@ -45,7 +45,7 @@ struct libvchan {
     bool peer_dead;
 };
 
-int libvchan__check_domain_alive(xc_interface *xc_handle, int dom);
+int libvchan__check_domain_alive(libvchan_t *ctrl);
 void libvchan__watch_peer_death(libvchan_t *ctrl);
 
 #endif
